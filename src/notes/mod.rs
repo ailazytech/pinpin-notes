@@ -173,6 +173,8 @@ struct NoteWin {
     unlocked: Option<Unlocked>,
     /// 手寫模式（工具列開著）
     ink: Option<InkState>,
+    /// 原位所在的螢幕不在（拔掉、關掉）時，暫時擺的位置。原位（Note 的 x、y）不動，螢幕回來就放回去
+    parked: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -201,6 +203,11 @@ impl Manager {
     fn note_of(&mut self, hwnd: HWND) -> Option<&mut Note> {
         let id = self.wins.iter().find(|w| w.hwnd == hwnd)?.id.clone();
         self.note(&id)
+    }
+    /// 紙張左上角現在在螢幕上的位置（暫放中就是暫放的位置）。
+    fn at(&mut self, hwnd: HWND) -> Option<(i32, i32)> {
+        let parked = self.win(hwnd)?.parked;
+        parked.or_else(|| self.note_of(hwnd).map(|n| (n.x, n.y)))
     }
     fn hwnd_of(&self, id: &str) -> Option<HWND> {
         self.wins.iter().find(|w| w.id == id).map(|w| w.hwnd)
@@ -357,29 +364,52 @@ fn reopen_all() {
     restore();
 }
 
-/// 建立視窗並顯示。`anim` = 出現時要播的動畫。
-fn open_window(note: &Note, anim: Option<AnimKind>) -> Option<HWND> {
-    // 位置不在任何螢幕上（例如拔掉外接螢幕、別台電腦匯入）就搬回主螢幕
-    let (scale, lay) = with(|m| (m.scale, render::layout(note, m.scale, &mut m.assets)))?;
-    unsafe {
-        let pw = (note.w as f32 * scale) as i32;
-        let center = POINT { x: note.x + pw / 2, y: note.y + 20 };
-        if MonitorFromPoint(center, MONITOR_DEFAULTTONULL).is_invalid() {
-            let wa = render::work_area_at(POINT { x: 0, y: 0 });
-            with(|m| {
-                if let Some(n) = m.note(&note.id) {
-                    n.x = wa.left + px(80.0);
-                    n.y = wa.top + px(80.0);
-                }
-            });
+/// 原位在某個螢幕上 → None；不在任何螢幕上（拔掉外接螢幕、別台電腦匯入）→ 暫時擺在主螢幕的哪裡。
+fn parking(note: &Note, scale: f32) -> Option<(i32, i32)> {
+    let (w, h) = ((note.w as f32 * scale) as i32, (note.h as f32 * scale) as i32);
+    let center = POINT { x: note.x + w / 2, y: note.y + 20 };
+    unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) }.is_invalid().then(|| park_in(&render::work_area_at(POINT { x: 0, y: 0 }), (note.x, note.y), (w, h), px(10.0)))
+}
+
+/// 整個螢幕搬進工作區：維持原本在那個螢幕上的相對位置，多張才不會全疊在一起。
+fn park_in(wa: &RECT, (x, y): (i32, i32), (w, h): (i32, i32), gap: i32) -> (i32, i32) {
+    let fit = |v: i32, lo: i32, hi: i32, len: i32| (lo + (v - lo).rem_euclid((hi - lo).max(1))).min(hi - gap - len).max(lo + gap);
+    (fit(x, wa.left, wa.right, w), fit(y, wa.top, wa.bottom, h))
+}
+
+/// 螢幕接上、拔掉或改解析度之後：原位看得到的放回原位，看不到的暫放在主螢幕。
+/// 系統自己也會搬視窗，所以每一張都照我們記的位置重新擺一次。
+pub fn replace_all() {
+    let wins = with(|m| m.wins.iter().filter(|w| w.down.is_none()).map(|w| w.hwnd).collect::<Vec<_>>()).unwrap_or_default();
+    for hwnd in wins {
+        with(|m| {
+            let scale = m.scale;
+            let parked = m.note_of(hwnd).and_then(|n| parking(n, scale));
+            if let Some(w) = m.win(hwnd) {
+                w.parked = parked;
+            }
+        });
+        let before = win::window_rect(hwnd);
+        redraw(hwnd);
+        let after = win::window_rect(hwnd);
+        if (before.left, before.top) != (after.left, after.top) {
+            // 編輯框是另一個視窗，不會跟著搬：收起來（內容會存）
+            edit::close_for(hwnd);
         }
     }
+}
+
+/// 建立視窗並顯示。`anim` = 出現時要播的動畫。
+fn open_window(note: &Note, anim: Option<AnimKind>) -> Option<HWND> {
+    let (scale, lay) = with(|m| (m.scale, render::layout(note, m.scale, &mut m.assets)))?;
+    let parked = parking(note, scale);
+    let (x, y) = parked.unwrap_or((note.x, note.y));
     let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES;
     if note.layer == Layer::Top {
         ex |= WS_EX_TOPMOST;
     }
     let hwnd = unsafe {
-        CreateWindowExW(ex, CLASS, w!("PinPin Notes"), WS_POPUP, note.x - lay.paper.left, note.y - lay.paper.top, lay.w, lay.h, None, None, Some(win::hinstance()), None).ok()?
+        CreateWindowExW(ex, CLASS, w!("PinPin Notes"), WS_POPUP, x - lay.paper.left, y - lay.paper.top, lay.w, lay.h, None, None, Some(win::hinstance()), None).ok()?
     };
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, layer_code(note.layer));
@@ -403,6 +433,7 @@ fn open_window(note: &Note, anim: Option<AnimKind>) -> Option<HWND> {
             editing: false,
             unlocked: None,
             ink: None,
+            parked,
         });
     });
     redraw(hwnd);
@@ -487,9 +518,10 @@ fn redraw(hwnd: HWND) {
         }
         let lines: Vec<Line> = w.unlocked.as_ref().map(|u| u.lines.clone()).unwrap_or_else(|| note.lines.clone());
         let lay = render::layout_ex(&note, scale, assets, w.ink.is_some());
+        let (x, y) = w.parked.unwrap_or((note.x, note.y));
         let pos = POINT {
-            x: note.x - lay.paper.left + (dx * scale) as i32,
-            y: note.y - lay.paper.top + (dy * scale) as i32,
+            x: x - lay.paper.left + (dx * scale) as i32,
+            y: y - lay.paper.top + (dy * scale) as i32,
         };
         let scene = Scene {
             note: &note,
@@ -705,11 +737,12 @@ fn drop_asset(hwnd: HWND, asset: &str, at: POINT) {
     let cat = assets::cat_of(asset);
     let idx = with(|m| {
         let scale = m.scale;
+        let (nx, ny) = m.at(hwnd)?;
         let note = m.note_of(hwnd)?;
         if matches!(note.kind, Kind::Sticker | Kind::Timer) {
             return None;
         }
-        let (lx, ly) = ((at.x - note.x) as f32 / scale, (at.y - note.y) as f32 / scale);
+        let (lx, ly) = ((at.x - nx) as f32 / scale, (at.y - ny) as f32 / scale);
         let a = match cat {
             Cat::Tape => Attach::tape(asset, lx - 55.0, ly + 3.0, lx + 55.0, ly - 3.0),
             Cat::Sticker => Attach { asset: asset.into(), x: lx, y: ly, angle: tilt_for(asset), ..Default::default() },
@@ -1169,9 +1202,10 @@ fn hit_ink_btn(hwnd: HWND, pt: POINT) -> Option<InkBtn> {
 fn ink_point(hwnd: HWND, screen: POINT) -> Option<(i32, i32)> {
     with(|m| {
         let s = m.scale;
+        let (nx, ny) = m.at(hwnd)?;
         let n = m.note_of(hwnd)?;
-        let x = ((screen.x - n.x) as f32 / s).clamp(0.0, n.w as f32);
-        let y = ((screen.y - n.y) as f32 / s).clamp(0.0, n.h as f32);
+        let x = ((screen.x - nx) as f32 / s).clamp(0.0, n.w as f32);
+        let y = ((screen.y - ny) as f32 / s).clamp(0.0, n.h as f32);
         Some(((x * 4.0).round() as i32, (y * 4.0).round() as i32))
     })
     .flatten()
@@ -1308,9 +1342,9 @@ fn snap(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
         m.wins
             .iter()
             .filter(|ow| ow.hwnd != hwnd)
-            .filter_map(|ow| m.board.notes.iter().find(|n| n.id == ow.id))
-            .filter(|n| n.kind != Kind::Sticker && n.angle == 0.0)
-            .map(|n| RECT { left: n.x, top: n.y, right: n.x + (n.w as f32 * scale) as i32, bottom: n.y + (n.h as f32 * scale) as i32 })
+            .filter_map(|ow| m.board.notes.iter().find(|n| n.id == ow.id).map(|n| (n, ow.parked.unwrap_or((n.x, n.y)))))
+            .filter(|(n, _)| n.kind != Kind::Sticker && n.angle == 0.0)
+            .map(|(n, (x, y))| RECT { left: x, top: y, right: x + (n.w as f32 * scale) as i32, bottom: y + (n.h as f32 * scale) as i32 })
             .collect()
     })
     .unwrap_or_default();
@@ -1347,6 +1381,8 @@ fn move_paper(hwnd: HWND, x: i32, y: i32) {
     let off = with(|m| {
         let hits = &m.win(hwnd)?.hits;
         let (lay, (mx, my)): (Layout, _) = (hits.layout, hits.offset());
+        // 使用者自己搬的：這裡就是新的原位
+        m.win(hwnd)?.parked = None;
         let n = m.note_of(hwnd)?;
         n.x = x;
         n.y = y;
@@ -1478,11 +1514,16 @@ fn turn_note(hwnd: HWND, steps: i32, resize: bool) {
             let w = ((w0 as f32 * (1.0 + steps as f32 * 0.08)).round() as i32).clamp(render::MIN_W, 1200);
             let k = w as f32 / w0 as f32;
             let h = ((h0 as f32 * k).round() as i32).max(render::MIN_H);
-            n.x += ((w0 - w) as f32 * s / 2.0).round() as i32;
-            n.y += ((h0 - h) as f32 * s / 2.0).round() as i32;
+            let (dx, dy) = (((w0 - w) as f32 * s / 2.0).round() as i32, ((h0 - h) as f32 * s / 2.0).round() as i32);
+            n.x += dx;
+            n.y += dy;
             (n.w, n.h) = (w, h);
             for a in &mut n.items {
                 (a.x, a.y, a.x2, a.y2) = (a.x * k, a.y * k, a.x2 * k, a.y2 * k);
+            }
+            if let Some((px, py)) = m.win(hwnd).and_then(|w| w.parked.as_mut()) {
+                *px += dx;
+                *py += dy;
             }
         } else {
             n.angle = tidy_angle(n.angle + steps as f32 * 6.0);
@@ -1620,7 +1661,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 Down::Item { idx, mode, start: screen, orig, moved: false, center }
             };
             let paper_grab = || {
-                let (nx, ny) = with(|m| m.note_of(hwnd).map(|n| (n.x, n.y))).flatten().unwrap_or((0, 0));
+                let (nx, ny) = with(|m| m.at(hwnd)).flatten().unwrap_or((0, 0));
                 Down::Paper { start: real, grab: POINT { x: real.x - nx, y: real.y - ny }, moved: false, click: None }
             };
             // 手寫中：工具列按鈕、工具列空白（拖整張）、紙上（寫字或擦掉）
@@ -1794,7 +1835,7 @@ unsafe extern "system" fn note_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             if let Some((dx, dy)) = nudge {
                 // 方向鍵微調位置（不吸附）
-                if let Some((x, y)) = with(|m| m.note_of(hwnd).map(|n| (n.x, n.y))).flatten() {
+                if let Some((x, y)) = with(|m| m.at(hwnd)).flatten() {
                     move_paper(hwnd, x + dx, y + dy);
                     save_board();
                 }
@@ -1923,7 +1964,7 @@ fn on_mouse_move(hwnd: HWND, pt: POINT) {
                 let sticker_note = with(|m| m.note_of(hwnd).is_some_and(|n| n.kind == Kind::Sticker)).unwrap_or(false);
                 if sticker_note && mode == ItemMode::Move {
                     // 桌面上的貼紙：拖的是整個視窗
-                    let (nx, ny) = with(|m| m.note_of(hwnd).map(|n| (n.x, n.y))).flatten().unwrap_or((0, 0));
+                    let (nx, ny) = with(|m| m.at(hwnd)).flatten().unwrap_or((0, 0));
                     with(|m| {
                         if let Some(w) = m.win(hwnd) {
                             w.down = Some(Down::Paper { start, grab: POINT { x: start.x - nx, y: start.y - ny }, moved: true, click: None });
@@ -3091,4 +3132,26 @@ pub fn make_logo(src: &str, dir: &str) {
 /// 安全的亂數（CNG），給 update.rs 產生匿名安裝碼用。
 pub fn random_bytes(n: usize) -> Vec<u8> {
     crypto::random(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_notes_keep_their_arrangement() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let size = (250, 220);
+        // 右邊螢幕上的兩張：搬進來還是一左一右，不會疊在一起
+        assert_eq!(park_in(&wa, (2020, 300), size, 10), (100, 300));
+        assert_eq!(park_in(&wa, (2420, 300), size, 10), (500, 300));
+        // 左邊、上面的螢幕（負的座標）也一樣
+        assert_eq!(park_in(&wa, (-1820, -740), size, 10), (100, 300));
+        // 螢幕比較大：塞進工作區，不會卡在邊緣外
+        assert_eq!(park_in(&wa, (1920 + 1900, 1030), size, 10), (1920 - 10 - 250, 1040 - 10 - 220));
+        // 工作列在上面、左邊
+        let wa = RECT { left: 60, top: 40, right: 1920, bottom: 1080 };
+        let (x, y) = park_in(&wa, (5000, 5000), size, 10);
+        assert!(x >= 70 && y >= 50 && x + 250 <= 1910 && y + 220 <= 1070);
+    }
 }

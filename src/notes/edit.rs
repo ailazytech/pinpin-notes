@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_GETFIRSTVISIBLELINE, EM_GETLINECOUNT, EM_GETRECT, EM_LINESCROLL, EM_SETMARGINS, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -46,6 +46,8 @@ struct Session {
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    /// 滾輪還沒滿一行的零頭（觸控板一次只送一點點）
+    static WHEEL: Cell<i32> = const { Cell::new(0) };
     static LABEL_FONT: Cell<Option<HFONT>> = const { Cell::new(None) };
 }
 
@@ -321,9 +323,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-/// 主迴圈先問這裡：Esc 收起、Enter（密碼）送出、Ctrl+Enter（文字）收起、Ctrl+A 全選、Ctrl+V 貼圖片。
+/// 滾輪捲編輯框。EDIT 沒有捲軸（WS_VSCROLL）時自己不理滾輪，要替它捲。
+fn wheel(edit: HWND, delta: i32) {
+    let mut per_notch = 3u32;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut per_notch as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let (top, count) = (SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None).0 as i32, SendMessageW(edit, EM_GETLINECOUNT, None, None).0 as i32);
+        let mut rc = RECT::default();
+        SendMessageW(edit, EM_GETRECT, None, Some(LPARAM(&mut rc as *mut _ as isize)));
+        let hdc = GetDC(Some(edit));
+        let old = SelectObject(hdc, HGDIOBJ(SendMessageW(edit, WM_GETFONT, None, None).0 as *mut _));
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(hdc, &mut tm);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(edit), hdc);
+        let page = ((rc.bottom - rc.top) / tm.tmHeight.max(1)).max(1);
+        // 系統設成「一次捲一頁」時是 u32::MAX
+        let per_notch = per_notch.min(page as u32) as i32;
+        // 換方向時零頭不算，馬上就有反應
+        let rest = WHEEL.get();
+        let total = if rest.signum() * delta.signum() < 0 { 0 } else { rest } + delta * per_notch;
+        WHEEL.set(total % WHEEL_DELTA as i32);
+        // 捲到最後一行貼著底就停，不捲出一片空白
+        let to = (top - total / WHEEL_DELTA as i32).clamp(0, (count - page).max(0));
+        if to != top {
+            SendMessageW(edit, EM_LINESCROLL, None, Some(LPARAM((to - top) as isize)));
+        }
+    }
+}
+
+/// 主迴圈先問這裡：滾輪捲動、Esc 收起、Enter（密碼）送出、Ctrl+Enter（文字）收起、Ctrl+A 全選、Ctrl+V 貼圖片。
 pub fn pre_translate(msg: &MSG) -> bool {
     let Some((edit, owner, is_password)) = session(|s| (s.edit, s.owner, matches!(s.what, What::Password(_)))) else { return false };
+    if msg.message == WM_MOUSEWHEEL && !is_password && (msg.hwnd == edit || msg.hwnd == owner) {
+        // 滑鼠在紙邊（便利貼本身）也一樣：正在寫字，捲的是看得到的編輯框
+        wheel(edit, (msg.wParam.0 >> 16) as u16 as i16 as i32);
+        return true;
+    }
     if msg.hwnd != edit || msg.message != WM_KEYDOWN {
         return false;
     }
@@ -357,5 +393,43 @@ pub fn pre_translate(msg: &MSG) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 看不見的視窗，訊息直接送給它：不碰桌面、不模擬輸入
+    #[test]
+    fn wheel_scrolls_the_edit_box() {
+        unsafe {
+            let text = wide(&(0..40).map(|i| format!("第 {i} 行")).collect::<Vec<_>>().join("\r\n"));
+            let style = WS_POPUP | WINDOW_STYLE((ES_AUTOVSCROLL | ES_NOHIDESEL | ES_MULTILINE | ES_WANTRETURN) as u32);
+            let edit = CreateWindowExW(WS_EX_TOOLWINDOW, w!("EDIT"), PCWSTR(text.as_ptr()), style, 0, 0, 200, 160, None, None, Some(win::hinstance()), None).unwrap();
+            let top = || SendMessageW(edit, EM_GETFIRSTVISIBLELINE, None, None).0 as i32;
+            // EDIT 自己不理滾輪，所以才要替它捲
+            SendMessageW(edit, WM_MOUSEWHEEL, Some(WPARAM(((-120i16 as u16 as usize) << 16) as usize)), Some(LPARAM(0)));
+            assert_eq!(top(), 0);
+            wheel(edit, -120);
+            let notch = top();
+            assert!(notch > 0);
+            wheel(edit, 120);
+            assert_eq!(top(), 0);
+            // 觸控板：四次小的等於一格
+            for _ in 0..4 {
+                wheel(edit, -30);
+            }
+            assert_eq!(top(), notch);
+            // 到底、到頂就停
+            wheel(edit, -120 * 100);
+            let end = top();
+            assert!(end > notch && end < 39, "{end}");
+            wheel(edit, -120);
+            assert_eq!(top(), end);
+            wheel(edit, 120 * 100);
+            assert_eq!(top(), 0);
+            let _ = DestroyWindow(edit);
+        }
     }
 }

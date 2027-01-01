@@ -83,6 +83,8 @@ pub fn quit() {
 
 /// 啟動後多久做第一次自動檢查（只跑一次就關掉）。
 const TIMER_UPDATE: usize = 51;
+/// 螢幕接上、拔掉後等系統搬完視窗（只跑一次）
+const TIMER_DISPLAY: usize = 52;
 
 fn settings_path() -> std::path::PathBuf {
     data_dir().join("settings.json")
@@ -428,6 +430,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_COPYDATA => {
             on_copydata(&*(lp.0 as *const COPYDATASTRUCT));
             LRESULT(1)
+        }
+        WM_DISPLAYCHANGE => {
+            // 接拔一次螢幕會連來好幾個，系統也還在搬視窗：等安靜下來再擺一次（同一個計時器會重新計時）
+            SetTimer(Some(hwnd), TIMER_DISPLAY, 800, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_DISPLAY => {
+            let _ = KillTimer(Some(hwnd), TIMER_DISPLAY);
+            notes::replace_all();
+            LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_UPDATE => {
             let _ = KillTimer(Some(hwnd), TIMER_UPDATE);
