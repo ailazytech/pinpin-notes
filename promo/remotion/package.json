@@ -12,16 +12,19 @@
     "screens": "node scripts/screens.mjs"
   },
   "dependencies": {
-    "@remotion/cli": "4.0.535",
-    "@remotion/motion-blur": "4.0.535",
-    "@remotion/paths": "4.0.535",
-    "@remotion/sfx": "4.0.535",
-    "react": "19.3.0",
-    "react-dom": "19.3.0",
-    "remotion": "4.0.535"
+    "@remotion/cli": "4.0.553",
+    "@remotion/motion-blur": "4.0.553",
+    "@remotion/paths": "4.0.553",
+    "@remotion/sfx": "4.0.553",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.553"
   },
   "devDependencies": {
-    "@types/react": "^19.3.0",
-    "typescript": "^7.0.2"
+    "@types/react": "^19.3.4",
+    "typescript": "^7.1.2"
+  },
+  "overrides": {
+    "ws": "^8.23.4"
   }
 }
